@@ -7,7 +7,7 @@
     /* Brand colors */
     --blue-primary: #005EFF;
     --purple-primary: #9F5FFF;
-    --green-primary: #13a124;
+    --green-primary: #14A024;
 
     /* Branch connector colors */
     --color-branch-1: #005EFF;
@@ -44,6 +44,7 @@
 html { scroll-behavior: smooth; }
 
 body {
+    overscroll-behavior: none;
     font-family: 'Noto Sans', -apple-system, sans-serif;
     background-color: var(--bg-viewport);
     background-image: url('bg.png');
@@ -202,9 +203,13 @@ body.dark-theme .icon-sun  { display: block; }
     overflow: hidden;
     z-index: 1;
     cursor: grab;
+    touch-action: none;          /* pan / pinch are handled by the engine */
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
 }
 
-.mindmap-viewport:active { cursor: grabbing; }
+.mindmap-viewport.is-dragging { cursor: grabbing; }
 
 .mindmap-canvas {
     position: absolute;
@@ -241,7 +246,6 @@ body.dark-theme .icon-sun  { display: block; }
     width: max-content;
     max-width: 460px;
     transform: translate(var(--ax), -50%) scale(var(--s));
-    will-change: translate;
     transition: opacity 0.3s, transform 0.3s var(--ease-smooth), box-shadow 0.3s;
 }
 
@@ -250,9 +254,11 @@ body.dark-theme .icon-sun  { display: block; }
 
 .mm-node.visible { opacity: 1; --s: 1; }
 
-.mm-node.visible:hover {
-    z-index: 20;
-    --s: 1.04;
+@media (hover: hover) {
+    .mm-node.visible:hover {
+        z-index: 20;
+        --s: 1.04;
+    }
 }
 
 /* Left-side nodes are mirrored: chevron + dot sit on the outer (left) edge */
@@ -327,11 +333,14 @@ body.dark-theme .icon-sun  { display: block; }
 }
 
 /* Level 1 ACTIVE state - simple solid border, no animation */
-.mm-node.level-1.is-active {
-    background: #FFFFFF;
-    color: #000000;
+.mm-node.is-active {
     outline: 2px solid var(--blue-primary);
     outline-offset: 2px;
+}
+
+.mm-node.level-1.is-active:not(.is-expanded) {
+    background: #FFFFFF;
+    color: #000000;
 }
 
 /* === LEVEL 2+ NODES (Button Third) Default === */
@@ -383,6 +392,15 @@ body.dark-theme .icon-sun  { display: block; }
     flex-shrink: 0;
     line-height: 0;
     cursor: pointer;
+    position: relative;
+}
+
+/* Finger-sized hit areas that don't change the layout */
+.node-info-trigger::after,
+.node-expand-btn::after {
+    content: '';
+    position: absolute;
+    inset: -10px -5px;
 }
 
 .node-info-trigger:hover {
@@ -411,29 +429,62 @@ body.dark-theme .icon-sun  { display: block; }
     border-color: rgba(255,255,255,0.6);
 }
 
-/* Expand Button (LEFT-facing chevron <) */
+/* Expand button: child count + chevron.
+   Closed, the chevron points back at the parent; once the branch is open it
+   flips to face the children. Left-side nodes are mirrored. */
 .node-expand-btn {
+    position: relative;
     display: flex;
     align-items: center;
-    justify-content: center;
+    gap: 2px;
     color: #6B7280;
     transition: transform 0.3s var(--ease-smooth);
     flex-shrink: 0;
 }
 
-/* When expanded: rotate left-facing < upward (counter-clockwise 90°) */
-.node-expand-btn.expanded {
-    transform: rotate(-90deg);
+.node-expand-btn .chevron {
+    display: block;
+    transition: transform 0.35s var(--ease-smooth);
 }
 
-.node-expand-btn:hover { transform: scale(1.2); }
-.node-expand-btn.expanded:hover { transform: rotate(-90deg) scale(1.2); }
+.side-right .node-expand-btn.expanded .chevron { transform: rotate(180deg); }
 
-/* Mirrored chevron for the left side (points away from the root) */
-.side-left .node-expand-btn { transform: scaleX(-1); }
-.side-left .node-expand-btn.expanded { transform: scaleX(-1) rotate(-90deg); }
-.side-left .node-expand-btn:hover { transform: scale(-1.2, 1.2); }
-.side-left .node-expand-btn.expanded:hover { transform: scale(-1.2, 1.2) rotate(-90deg); }
+.side-left .node-expand-btn { flex-direction: row-reverse; }
+.side-left .node-expand-btn .chevron { transform: rotate(180deg); }
+.side-left .node-expand-btn.expanded .chevron { transform: rotate(0deg); }
+
+/* The root has branches on both sides: its chevron turns down instead */
+.side-center .node-expand-btn.expanded .chevron { transform: rotate(-90deg); }
+
+@media (hover: hover) {
+    .node-expand-btn:hover { transform: scale(1.2); }
+}
+
+/* How many nodes are inside */
+.node-count,
+.crumb-count,
+.detail-expand-count {
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background: rgba(0,0,0,0.07);
+    font-family: 'Noto Sans', sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 16px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+
+.mm-node.level-0 .node-count,
+.mm-node.is-expanded .node-count {
+    background: rgba(255,255,255,0.22);
+    color: #FFFFFF;
+}
+
+body.dark-theme .node-count { background: rgba(255,255,255,0.12); }
 
 .node-emoji { font-size: 16px; }
 
@@ -911,11 +962,140 @@ body.dark-theme .sidebar-item .item-label { color: #e6edf3; }
     background: var(--green-primary); border-color: var(--green-primary); color: #FFF;
 }
 
+/* ============ PATH BAR ============ */
+.mm-breadcrumb {
+    position: fixed;
+    top: 66px; left: 12px;
+    max-width: calc(100vw - 24px);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px;
+    background: rgba(255,255,255,0.96);
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    box-shadow: var(--shadow-card);
+    z-index: 60;
+    font-family: 'Noto Sans', sans-serif;
+    font-size: 12px;
+}
+
+.crumb-track {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-radius: 999px;
+}
+.crumb-track::-webkit-scrollbar { display: none; }
+
+.crumb {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    font: inherit;
+    font-weight: 500;
+    color: var(--text-grey-900);
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.2s;
+}
+.crumb:hover { background: rgba(0,94,255,0.08); }
+.crumb.current { background: var(--blue-primary); color: #FFFFFF; }
+.crumb.current .crumb-count { background: rgba(255,255,255,0.22); }
+
+.crumb-label {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.crumb-sep { color: #A1A3A7; flex-shrink: 0; }
+
+.crumb-total {
+    flex-shrink: 0;
+    padding: 0 10px 0 8px;
+    border-left: 1px solid var(--border-subtle);
+    color: #6B7280;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+.crumb-total b { color: var(--text-grey-900); font-weight: 600; }
+
+body.dark-theme .mm-breadcrumb { background: rgba(22,27,34,0.96); }
+body.dark-theme .crumb-count { background: rgba(255,255,255,0.12); }
+
+/* ============ DETAIL: OPEN BRANCH BUTTON ============ */
+.detail-content .detail-expand-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 16px;
+    margin-bottom: 18px;
+    background: #EEF3FF;
+    border: 1px solid rgba(0,94,255,0.25);
+    border-radius: var(--radius-md);
+    color: var(--blue-primary);
+    font-family: 'Noto Sans', sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.2s;
+}
+.detail-content .detail-expand-btn:hover { background: #E0EAFF; }
+.detail-expand-count { background: rgba(0,94,255,0.14); }
+
+body.dark-theme .detail-content .detail-expand-btn {
+    background: rgba(0,94,255,0.16);
+    border-color: rgba(88,150,255,0.35);
+    color: #9CC0FF;
+}
+
 /* ============ RESPONSIVE ============ */
 @media (max-width: 768px) {
     .toolbar-right .btn-tool span { display: none; }
     .btn-tool { padding: 7px 10px; }
-    .detail-panel { width: 100%; right: -100%; }
+    /* Detail panel becomes a bottom sheet so the map stays visible above it */
+    .detail-panel {
+        top: auto; left: 0; right: 0; bottom: 0;
+        width: 100%;
+        max-height: 52vh;
+        max-height: 52dvh;
+        padding: 26px 18px 22px;
+        border-left: none;
+        border-radius: 18px 18px 0 0;
+        box-shadow: 0 -6px 24px rgba(0,0,0,0.16);
+        transform: translateY(105%);
+        transition: transform 0.35s var(--ease-smooth);
+        overscroll-behavior: contain;
+    }
+    .detail-panel.open { right: 0; transform: translateY(0); }
+    .detail-panel::before {
+        content: '';
+        position: absolute;
+        top: 9px; left: 50%;
+        width: 36px; height: 4px;
+        margin-left: -18px;
+        border-radius: 2px;
+        background: rgba(128,128,128,0.35);
+    }
+    .detail-content .detail-emoji { font-size: 24px; margin-bottom: 6px; }
+    .detail-content .detail-description { margin-bottom: 14px; }
+
+    .mm-breadcrumb { top: 62px; left: 8px; max-width: calc(100vw - 16px); }
+    .crumb { padding: 7px 9px; }
+    .crumb-label { max-width: 120px; }
+    .crumb-unit { display: none; }
     .sidebar-panel { width: 100%; left: -100%; }
     .toolbar-title h1 { font-size: 13px; }
     
@@ -953,7 +1133,7 @@ body.dark-theme .sidebar-item .item-label { color: #e6edf3; }
 /* Extra-narrow phones (portrait) */
 @media (max-width: 480px) {
     .mm-node {
-        max-width: 152px;   /* both topic columns fit a 375px phone at min zoom */
+        max-width: 164px;   /* both topic columns fit a 360–375px phone at min zoom */
         padding: 6px 8px;
     }
 
@@ -965,6 +1145,10 @@ body.dark-theme .sidebar-item .item-label { color: #e6edf3; }
     .node-content { gap: 4px; }
     .node-emoji { font-size: 12px; }
     .node-info-trigger { width: 16px; height: 16px; font-size: 10px; }
+    /* The node itself is the tap target on phones, so the empty ○ is hidden to
+       give the title room; the green ✓ still shows inside the node once opened */
+    .mm-node .node-info-trigger:not(.checked) { display: none; }
+    .node-label { hyphens: auto; -webkit-hyphens: auto; }
     .node-info-trigger svg { width: 10px; height: 10px; }
     .node-expand-btn svg { width: 14px; height: 14px; }
 

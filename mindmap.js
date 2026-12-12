@@ -12,7 +12,7 @@
         centerX: 3000,
         centerY: 2000,
         gapX: 90,             // gap between a parent's edge and its children's column
-        gapXMobile: 28,
+        gapXMobile: 22,
         rowGap: 20,           // vertical gap between stacked leaf nodes
         rowGapMobile: 12,
         groupGap: 14,         // extra space around an expanded group
@@ -24,6 +24,8 @@
         readableZoom: 0.75,   // auto-focus never zooms out further than this
         edgeMargin: 60,       // screen px the map keeps from the viewport edge
         focusPadding: 80,     // px padding when revealing a branch
+        tapSlop: 8,           // px a finger may move and still count as a tap
+        momentumTime: 325,    // ms time-constant of the glide after a flick
     };
 
     // ---- STATE ----
@@ -40,12 +42,9 @@
         layoutAnim: null,
         animFrameId: null,
         layoutFrameId: null,
-        // Pan dragging
-        isPanning: false,
-        startPanX: 0,
-        startPanY: 0,
-        startMouseX: 0,
-        startMouseY: 0,
+        focusId: "root",                // node the path bar points at
+        applyFrameId: null,
+        momentumFrameId: null,
     };
 
     // ---- DOM REFS ----
@@ -64,6 +63,7 @@
     function init() {
         initTheme();
         createParticles();
+        createBreadcrumb();
         buildMindmap();
         jumpToRoot();
         bindGlobalEvents();
@@ -156,7 +156,7 @@
     }
 
     function isMobile() {
-        return viewport.offsetWidth < 768;
+        return viewport.offsetWidth <= 768;
     }
 
     /** Fixed floor: zooming out further would make labels unreadable.
@@ -184,7 +184,7 @@
         return {
             minX: Math.min(ax, bx), maxX: Math.max(ax, bx),
             minY: Math.min(ay, by), maxY: Math.max(ay, by),
-            fitsX: bx >= ax, fitsY: by >= ay,
+            fitsX: bx >= ax - 1, fitsY: by >= ay - 1,   // 1px slack for rounding
         };
     }
 
@@ -244,7 +244,53 @@
         state.animFrameId = requestAnimationFrame(cameraTick);
     }
 
+    /** Apply pan / zoom at most once per frame while a finger is moving */
+    function scheduleApply() {
+        if (state.applyFrameId) return;
+        state.applyFrameId = requestAnimationFrame(() => {
+            state.applyFrameId = null;
+            applyTransform();
+        });
+    }
+
+    /** Let the map glide on after a flick, slowing down smoothly */
+    function startMomentum(vx, vy) {
+        const speed = Math.hypot(vx, vy);   // px per ms
+        if (speed < 0.15) return;
+        const maxSpeed = 4;
+        if (speed > maxSpeed) { vx *= maxSpeed / speed; vy *= maxSpeed / speed; }
+
+        let last = performance.now();
+        const step = (now) => {
+            const dt = Math.min(48, now - last);
+            last = now;
+            const wantX = state.panX + vx * dt;
+            const wantY = state.panY + vy * dt;
+            const c = clampPan(wantX, wantY, state.zoom);
+            if (c.x !== wantX) vx = 0;   // reached the edge of the map
+            if (c.y !== wantY) vy = 0;
+            state.panX = c.x;
+            state.panY = c.y;
+            applyTransform(false);
+
+            const decay = Math.exp(-dt / CONFIG.momentumTime);
+            vx *= decay;
+            vy *= decay;
+            if (Math.hypot(vx, vy) < 0.02) { state.momentumFrameId = null; return; }
+            state.momentumFrameId = requestAnimationFrame(step);
+        };
+        state.momentumFrameId = requestAnimationFrame(step);
+    }
+
+    function stopMomentum() {
+        if (state.momentumFrameId) {
+            cancelAnimationFrame(state.momentumFrameId);
+            state.momentumFrameId = null;
+        }
+    }
+
     function cancelAnimation() {
+        stopMomentum();
         state.cameraAnim = null;
         if (state.animFrameId) {
             cancelAnimationFrame(state.animFrameId);
@@ -285,6 +331,35 @@
         state.zoom = v.z;
         state.panX = v.x;
         state.panY = v.y;
+        rememberViewportSize();
+        applyTransform();
+    }
+
+    function rememberViewportSize() {
+        state.viewW = viewport.offsetWidth;
+        state.viewH = viewport.offsetHeight;
+    }
+
+    /**
+     * After a resize / rotation keep the same world point in the middle of the
+     * screen. If the first layout happened while the page had no size yet
+     * (hidden tab, embedded frame), start over with the root centred.
+     */
+    function handleResize() {
+        const oldW = state.viewW, oldH = state.viewH;
+        buildMindmap();
+        updateMinZoom();
+        if (!oldW || !oldH) {
+            jumpToRoot();
+            return;
+        }
+        cancelAnimation();
+        const cx = (oldW / 2 - state.panX) / state.zoom;
+        const cy = (oldH / 2 - state.panY) / state.zoom;
+        state.zoom = clampZoom(state.zoom);
+        state.panX = viewport.offsetWidth / 2 - cx * state.zoom;
+        state.panY = viewport.offsetHeight / 2 - cy * state.zoom;
+        rememberViewportSize();
         applyTransform();
     }
 
@@ -303,17 +378,23 @@
         animateTo(viewport.offsetWidth / 2 - cx * z, viewport.offsetHeight / 2 - n.ty * z, z);
     }
 
-    /** Screen area not covered by the side panels */
+    /** Screen area not covered by the path bar or the panels */
     function visibleRect() {
         const vw = viewport.offsetWidth;
         const vh = viewport.offsetHeight;
-        let left = 0, right = vw;
-        if (vw > 768) {
-            if (detailPanel.classList.contains("open")) right -= detailPanel.offsetWidth;
+        let left = 0, right = vw, top = 0, bottom = vh;
+        if (breadcrumbEl) top += breadcrumbEl.offsetHeight + 12;
+
+        const detailOpen = detailPanel.classList.contains("open");
+        if (isMobile()) {
+            // Phones: the detail panel is a bottom sheet
+            if (detailOpen) bottom = Math.max(top + 120, bottom - detailPanel.offsetHeight);
+        } else {
+            if (detailOpen) right -= detailPanel.offsetWidth;
             const sidebar = document.getElementById("sidebarPanel");
             if (sidebar && sidebar.classList.contains("open")) left += sidebar.offsetWidth;
         }
-        return { left, right, top: 0, bottom: vh };
+        return { left, right, top, bottom };
     }
 
     /** Get the bounding box (world coords) of a node + visible descendants */
@@ -343,7 +424,16 @@
      * keep the current zoom if it fits, otherwise zoom out (but stay readable).
      */
     function focusOnSubtree(nodeId) {
-        const bbox = getSubtreeBBox(nodeId);
+        revealBox(getSubtreeBBox(nodeId));
+    }
+
+    /** Make sure a single node is on screen (e.g. not hidden under a panel) */
+    function revealNode(nodeId) {
+        const n = state.nodes.get(nodeId);
+        if (n && !n.leaving) revealBox(nodeBox(n));
+    }
+
+    function revealBox(bbox) {
         if (!bbox) return;
 
         const rect = visibleRect();
@@ -380,11 +470,38 @@
     //  BUILD / LAYOUT
     // ============================================================
 
+    function countLeaves(node) {
+        if (!node.children || node.children.length === 0) return 1;
+        return node.children.reduce((sum, c) => sum + countLeaves(c), 0);
+    }
+
+    /**
+     * How many topics (in order) go on the right. Balances both the collapsed
+     * view (topic count) and the fully expanded view (leaf count), so small
+     * chapters with a few big topics don't end up lopsided. Fixed per map,
+     * so nodes never jump sides.
+     */
+    let rightCountCache = null;
+    function getRightCount() {
+        if (rightCountCache !== null) return rightCountCache;
+        const kids = MINDMAP_DATA.children || [];
+        if (kids.length < 2) return (rightCountCache = kids.length);
+        const weights = kids.map(countLeaves);
+        const total = weights.reduce((a, b) => a + b, 0);
+        const n = kids.length;
+        let best = Math.ceil(n / 2), bestDiff = Infinity, acc = 0;
+        for (let k = 1; k < n; k++) {
+            acc += weights[k - 1];
+            const diff = Math.abs(acc - (total - acc)) / total + Math.abs(k - (n - k)) / n;
+            if (diff < bestDiff || (diff === bestDiff && k > best)) { bestDiff = diff; best = k; }
+        }
+        return (rightCountCache = best);
+    }
+
     /** Visible nodes in depth-first order with their side + depth */
     function collectVisible() {
         const list = [];
-        const rootKids = MINDMAP_DATA.children || [];
-        const rightCount = Math.ceil(rootKids.length / 2);
+        const rightCount = getRightCount();
 
         function walk(data, depth, side, parentId, branchIdx) {
             list.push({ data, depth, side, parentId, branchIndex: branchIdx });
@@ -463,6 +580,7 @@
 
         startLayoutAnimation();
         revealNodes(created);
+        updateBreadcrumb();
     }
 
     function computeLayout(visible) {
@@ -534,6 +652,10 @@
         const e = easeOutCubic(t);
 
         state.nodes.forEach(n => {
+            // Nodes that are already in place cost nothing
+            n.moving = !n.placed || n.fromX !== n.tx || n.fromY !== n.ty;
+            if (!n.moving) return;
+            n.placed = true;
             n.x = n.fromX + (n.tx - n.fromX) * e;
             n.y = n.fromY + (n.ty - n.fromY) * e;
             n.el.style.translate = `${n.x}px ${n.y}px`;
@@ -581,6 +703,9 @@
                 if (!n.leaving) requestAnimationFrame(() => n.path && !n.leaving && n.path.classList.add("visible"));
             }
 
+            if (n.pathDrawn && !n.moving && !parent.moving) return;
+            n.pathDrawn = true;
+
             // Parent outer edge -> child inner edge
             const x1 = childAnchorX(parent, n.side, parent.x);
             n.path.setAttribute("d", createCurvedPath(x1, parent.y, n.x, n.y));
@@ -626,9 +751,11 @@
             }
         }
 
-        // Expand chevron — points away from the root, rotates when open
+        // Expand button: how many nodes are inside + a chevron that faces the
+        // parent while closed and flips towards the children once open
         if (hasChildren) {
             innerHTML += `<div class="node-expand-btn ${isExpanded ? 'expanded' : ''}" title="${isExpanded ? 'Collapse' : 'Expand'}">
+                <span class="node-count">${data.children.length}</span>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" class="chevron">
                     <path d="M15 18l-6-6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
@@ -692,6 +819,7 @@
     // ============================================================
 
     function toggleExpand(id) {
+        state.focusId = id;
         if (state.expandedIds.has(id)) {
             collapseRecursive(id);
             buildMindmap();
@@ -760,9 +888,11 @@
         if (activeEl) activeEl.classList.add("is-active");
 
         // Auto-mark as visited + update dot in-place (no full rebuild)
-        if (!state.visitedIds.has(data.id)) {
+        const firstVisit = !state.visitedIds.has(data.id);
+        if (firstVisit) {
             state.visitedIds.add(data.id);
             if (activeEl) {
+                activeEl.classList.add("is-visited");
                 const dot = activeEl.querySelector(".node-info-trigger");
                 if (dot) {
                     dot.classList.add("checked");
@@ -781,6 +911,15 @@
 
 
         if (data.description) html += `<p class="detail-description">${data.description}</p>`;
+
+        // One big button to open / close this node's branch
+        const kidCount = data.children ? data.children.length : 0;
+        if (kidCount > 0) {
+            html += `<button class="detail-expand-btn" type="button">
+                <span class="detail-expand-count">${kidCount}</span>
+                <span class="detail-expand-label">${expandLabel(data)}</span>
+            </button>`;
+        }
 
         if (data.keywords && data.keywords.length > 0) {
             html += `<div class="detail-section">
@@ -810,11 +949,108 @@
 
         const quizBtn = detailContent.querySelector(".quiz-btn");
         if (quizBtn) quizBtn.addEventListener("click", () => openQuiz(data));
+
+        const expandBtn = detailContent.querySelector(".detail-expand-btn");
+        if (expandBtn) {
+            expandBtn.addEventListener("click", () => {
+                // Phones: move the sheet out of the way so the new nodes are visible
+                if (isMobile()) closeDetail();
+                toggleExpand(data.id);
+                expandBtn.querySelector(".detail-expand-label").textContent = expandLabel(data);
+            });
+        }
+
+        detailPanel.scrollTop = 0;
+        // Phones only show the dot once visited, which changes the node's size
+        if (firstVisit && isMobile()) buildMindmap();
+        setFocus(data.id);
+        revealNode(data.id);
+    }
+
+    function expandLabel(data) {
+        const n = data.children.length;
+        const open = state.expandedIds.has(data.id);
+        return `${open ? "Hide" : "Show"} sub-topic${n === 1 ? "" : "s"}`;
     }
 
     function closeDetail() {
         detailPanel.classList.remove("open");
         canvas.querySelectorAll(".mm-node.is-active").forEach(n => n.classList.remove("is-active"));
+    }
+
+    // ============================================================
+    //  PATH BAR  —  where am I, and how much of the map is open
+    // ============================================================
+
+    let breadcrumbEl = null;
+    let totalNodesCache = null;
+
+    function createBreadcrumb() {
+        breadcrumbEl = document.createElement("nav");
+        breadcrumbEl.className = "mm-breadcrumb";
+        breadcrumbEl.setAttribute("aria-label", "Current branch");
+        document.body.appendChild(breadcrumbEl);
+
+        breadcrumbEl.addEventListener("click", (e) => {
+            const crumb = e.target.closest(".crumb");
+            if (!crumb) return;
+            const id = crumb.dataset.id;
+            setFocus(id);
+            if (id === "root") focusRoot();
+            else focusOnSubtree(id);
+        });
+    }
+
+    function countNodes(node) {
+        return 1 + (node.children || []).reduce((sum, c) => sum + countNodes(c), 0);
+    }
+
+    /** Node data from the root down to the given node */
+    function getPath(id) {
+        const path = [];
+        let cur = id;
+        while (cur) {
+            const data = findNodeData(MINDMAP_DATA, cur);
+            if (!data) break;
+            path.unshift(data);
+            cur = findParentId(MINDMAP_DATA, cur);
+        }
+        return path;
+    }
+
+    function setFocus(id) {
+        state.focusId = id;
+        updateBreadcrumb();
+    }
+
+    function updateBreadcrumb() {
+        if (!breadcrumbEl) return;
+        const isShown = (id) => { const n = state.nodes.get(id); return !!n && !n.leaving; };
+
+        // If the focused node was collapsed away, fall back to its nearest visible ancestor
+        let path = getPath(state.focusId);
+        while (path.length > 1 && !isShown(path[path.length - 1].id)) path.pop();
+        if (path.length === 0) path = [MINDMAP_DATA];
+
+        if (totalNodesCache === null) totalNodesCache = countNodes(MINDMAP_DATA);
+        const shown = visibleNodes().length;
+
+        const crumbs = path.map((d, i) => {
+            const kids = d.children ? d.children.length : 0;
+            const label = d.label.replace(/\n/g, " ");
+            return `<button type="button" class="crumb${i === path.length - 1 ? " current" : ""}" data-id="${d.id}" title="${label}">
+                ${d.emoji ? `<span class="crumb-emoji">${d.emoji}</span>` : ""}
+                <span class="crumb-label">${label}</span>
+                ${kids ? `<span class="crumb-count">${kids}</span>` : ""}
+            </button>`;
+        }).join(`<span class="crumb-sep">›</span>`);
+
+        breadcrumbEl.innerHTML = `<div class="crumb-track">${crumbs}</div>
+            <span class="crumb-total" title="Nodes open / total nodes in this map"><b>${shown}</b> / ${totalNodesCache}<span class="crumb-unit"> nodes</span></span>`;
+
+        // Keep the current (last) crumb in view on narrow screens
+        const track = breadcrumbEl.querySelector(".crumb-track");
+        track.scrollLeft = track.scrollWidth;
     }
 
     // ============================================================
@@ -897,99 +1133,137 @@
             viewport.scrollLeft = 0;
         });
 
-        // ---- Mouse pan ----
-        viewport.addEventListener("mousedown", (e) => {
-            if (e.target.closest(".mm-node") || e.target.closest(".detail-panel")) return;
-            state.isPanning = true;
-            cancelAnimation();
-            state.startMouseX = e.clientX;
-            state.startMouseY = e.clientY;
-            state.startPanX = state.panX;
-            state.startPanY = state.panY;
-        });
+        // ---- Drag to pan (mouse, touch, pen) + pinch to zoom ----
+        // A drag may start anywhere, including on a node: small movements stay
+        // taps, larger ones move the map and the click that would follow is dropped.
+        const pointers = new Map();   // pointerId -> { x, y }
+        let drag = null;              // one-finger pan
+        let pinch = null;             // two-finger zoom
+        let suppressClick = false;
 
-        window.addEventListener("mousemove", (e) => {
-            if (!state.isPanning) return;
-            state.panX = state.startPanX + (e.clientX - state.startMouseX);
-            state.panY = state.startPanY + (e.clientY - state.startMouseY);
-            applyTransform();
-        });
-
-        window.addEventListener("mouseup", () => { state.isPanning = false; });
-
-        // ---- Touch pan & pinch zoom ----
-        let touchStartX, touchStartY, touchStartPanX, touchStartPanY;
-        let initialPinchDistance = null;
-        let initialPinchZoom = null;
-        let initialPinchCenter = null;
-
-        function getDistance(t1, t2) {
-            return Math.sqrt((t2.clientX - t1.clientX) ** 2 + (t2.clientY - t1.clientY) ** 2);
+        function viewportPoint(x, y) {
+            const rect = viewport.getBoundingClientRect();
+            return { x: x - rect.left, y: y - rect.top };
         }
 
-        function getCenter(t1, t2) {
-            return {
-                x: (t1.clientX + t2.clientX) / 2,
-                y: (t1.clientY + t2.clientY) / 2
+        function startDrag(p) {
+            drag = { startX: p.x, startY: p.y, panX: state.panX, panY: state.panY, moved: false, samples: [] };
+        }
+
+        function startPinch() {
+            const [a, b] = [...pointers.values()];
+            const mid = viewportPoint((a.x + b.x) / 2, (a.y + b.y) / 2);
+            pinch = {
+                dist: Math.hypot(b.x - a.x, b.y - a.y) || 1,
+                zoom: state.zoom,
+                // world point under the fingers — it stays under them while pinching
+                wx: (mid.x - state.panX) / state.zoom,
+                wy: (mid.y - state.panY) / state.zoom,
             };
+            drag = null;
+            suppressClick = true;
         }
 
-        viewport.addEventListener("touchstart", (e) => {
-            if (e.touches.length === 1 && !e.target.closest(".mm-node")) {
-                cancelAnimation();
-                touchStartX = e.touches[0].clientX;
-                touchStartY = e.touches[0].clientY;
-                touchStartPanX = state.panX;
-                touchStartPanY = state.panY;
-            } else if (e.touches.length === 2) {
-                cancelAnimation();
-                initialPinchDistance = getDistance(e.touches[0], e.touches[1]);
-                initialPinchZoom = state.zoom;
-                const center = getCenter(e.touches[0], e.touches[1]);
-                const rect = viewport.getBoundingClientRect();
-                initialPinchCenter = {
-                    x: center.x - rect.left,
-                    y: center.y - rect.top
-                };
-            }
-        }, { passive: false });
-
-        viewport.addEventListener("touchmove", (e) => {
-            if (e.touches.length === 1 && touchStartX !== undefined) {
-                state.panX = touchStartPanX + (e.touches[0].clientX - touchStartX);
-                state.panY = touchStartPanY + (e.touches[0].clientY - touchStartY);
-                applyTransform();
-            } else if (e.touches.length === 2 && initialPinchDistance !== null) {
-                e.preventDefault(); // prevent native scroll/zoom
-                const currentDistance = getDistance(e.touches[0], e.touches[1]);
-                const distanceRatio = currentDistance / initialPinchDistance;
-
-                const newZoom = clampZoom(initialPinchZoom * distanceRatio);
-                const zoomRatio = newZoom / state.zoom;
-
-                state.zoom = newZoom;
-                state.panX = initialPinchCenter.x - (initialPinchCenter.x - state.panX) * zoomRatio;
-                state.panY = initialPinchCenter.y - (initialPinchCenter.y - state.panY) * zoomRatio;
-
-                applyTransform();
-            }
-        }, { passive: false });
-
-        viewport.addEventListener("touchend", (e) => {
-            if (e.touches.length < 2) {
-                initialPinchDistance = null;
-            }
-            if (e.touches.length === 0) {
-                touchStartX = undefined;
-            }
+        viewport.addEventListener("pointerdown", (e) => {
+            if (e.pointerType === "mouse" && e.button !== 0) return;
+            if (e.target.closest(".scrollbar-h, .scrollbar-v")) return;
+            cancelAnimation();   // also stops a glide in progress
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (pointers.size === 1) startDrag(pointers.get(e.pointerId));
+            else if (pointers.size === 2) startPinch();
         });
 
-        // ---- Wheel zoom ----
+        window.addEventListener("pointermove", (e) => {
+            const p = pointers.get(e.pointerId);
+            if (!p) return;
+            // Mouse button was released outside the window: finish the drag
+            if (e.pointerType === "mouse" && e.buttons === 0) { endPointer(e); return; }
+            p.x = e.clientX;
+            p.y = e.clientY;
+
+            if (pinch && pointers.size >= 2) {
+                const [a, b] = [...pointers.values()];
+                const mid = viewportPoint((a.x + b.x) / 2, (a.y + b.y) / 2);
+                state.zoom = clampZoom(pinch.zoom * Math.hypot(b.x - a.x, b.y - a.y) / pinch.dist);
+                state.panX = mid.x - pinch.wx * state.zoom;
+                state.panY = mid.y - pinch.wy * state.zoom;
+                scheduleApply();
+                return;
+            }
+            if (!drag) return;
+
+            const dx = p.x - drag.startX;
+            const dy = p.y - drag.startY;
+            if (!drag.moved) {
+                const slop = e.pointerType === "mouse" ? 4 : CONFIG.tapSlop;
+                if (Math.hypot(dx, dy) < slop) return;
+                drag.moved = true;
+                // measure from here so the map doesn't jump when the drag is recognised
+                drag.startX = p.x;
+                drag.startY = p.y;
+                viewport.classList.add("is-dragging");
+                try { viewport.setPointerCapture(e.pointerId); } catch (err) { /* pointer already gone */ }
+                return;
+            }
+
+            const c = clampPan(drag.panX + dx, drag.panY + dy, state.zoom);
+            // re-anchor at the map edge so reversing direction responds immediately
+            drag.panX += c.x - (drag.panX + dx);
+            drag.panY += c.y - (drag.panY + dy);
+            state.panX = c.x;
+            state.panY = c.y;
+            drag.samples.push({ t: e.timeStamp, x: p.x, y: p.y });
+            if (drag.samples.length > 10) drag.samples.shift();
+            scheduleApply();
+        });
+
+        function endPointer(e) {
+            if (!pointers.has(e.pointerId)) return;
+            pointers.delete(e.pointerId);
+            if (pointers.size === 0) setTimeout(() => { suppressClick = false; }, 80);
+
+            if (pinch) {
+                pinch = null;
+                // one finger still down: carry on as a pan, without a jump
+                if (pointers.size === 1) {
+                    startDrag([...pointers.values()][0]);
+                    drag.moved = true;
+                }
+                return;
+            }
+            if (!drag) return;
+
+            const d = drag;
+            drag = null;
+            viewport.classList.remove("is-dragging");
+            if (!d.moved) return;   // it was a tap — let the click through
+            suppressClick = true;
+
+            // Flick: keep gliding at the speed of the last ~100 ms
+            const last = d.samples[d.samples.length - 1];
+            const first = d.samples.find(s => last.t - s.t <= 100);
+            if (e.type === "pointerup" && last && first && last.t > first.t && e.timeStamp - last.t < 80) {
+                startMomentum((last.x - first.x) / (last.t - first.t), (last.y - first.y) / (last.t - first.t));
+            }
+        }
+        window.addEventListener("pointerup", endPointer);
+        window.addEventListener("pointercancel", endPointer);
+
+        // A drag that started on a node must not open it
+        viewport.addEventListener("click", (e) => {
+            if (!suppressClick) return;
+            e.stopPropagation();
+            e.preventDefault();
+        }, true);
+
+        // ---- Wheel / trackpad zoom ----
         viewport.addEventListener("wheel", (e) => {
             e.preventDefault();
             cancelAnimation();
-            const delta = e.deltaY > 0 ? 0.92 : 1.08;
-            const newZoom = clampZoom(state.zoom * delta);
+            // Proportional: smooth on trackpads, one clear step per mouse-wheel notch
+            const unit = e.deltaMode === 1 ? 33 : 1;
+            const dy = Math.max(-150, Math.min(150, e.deltaY * unit));
+            const newZoom = clampZoom(state.zoom * Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0012)));
 
             const rect = viewport.getBoundingClientRect();
             const mouseX = e.clientX - rect.left;
@@ -1023,6 +1297,7 @@
 
     // ---- EXPAND/COLLAPSE ALL ----
     function expandAll() {
+        state.focusId = "root";
         expandRecursive(MINDMAP_DATA);
         buildMindmap();
         // Show as much as possible; clampZoom keeps it at a legible size
@@ -1036,6 +1311,7 @@
     }
 
     function collapseAll() {
+        state.focusId = "root";
         state.expandedIds.clear();
         state.expandedIds.add("root");
         buildMindmap();
@@ -1249,13 +1525,13 @@
                     state.expandedIds.add("root");
                     buildMindmap();
                 }
+                if (window.innerWidth <= 768) {
+                    document.getElementById("sidebarPanel").classList.remove("open");
+                }
                 centerOnNode(id, Math.max(state.zoom, CONFIG.readableZoom));
                 const nodeData = findNodeData(MINDMAP_DATA, id);
                 if (nodeData && (nodeData.description || nodeData.fact || nodeData.quiz)) {
                     openDetail(nodeData);
-                }
-                if (window.innerWidth <= 768) {
-                    document.getElementById("sidebarPanel").classList.remove("open");
                 }
             });
         });
@@ -1266,11 +1542,12 @@
 
     // Re-measure on resize (mobile breakpoints change node widths) and keep the map on screen
     let resizeTimer = null;
-    window.addEventListener("resize", () => {
+    function scheduleResize() {
+        if (viewport.offsetWidth === state.viewW && viewport.offsetHeight === state.viewH) return;
         clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(() => {
-            buildMindmap();
-            clampCamera();
-        }, 120);
-    });
+        resizeTimer = setTimeout(handleResize, 120);
+    }
+    // Watch the map area itself so a hidden-then-shown page or rotated phone is caught too
+    if (window.ResizeObserver) new ResizeObserver(scheduleResize).observe(viewport);
+    else window.addEventListener("resize", scheduleResize);
 })();
